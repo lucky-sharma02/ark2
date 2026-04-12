@@ -146,7 +146,8 @@ export function activate(context: vscode.ExtensionContext) {
                                 data: {
                                     path: filePath,
                                     newCode: newCode,
-                                    diff: diffResult
+                                    diff: diffResult,
+                                    language: getLanguageFromPath(filePath) // ✅ Detect language
                                 }
                             });
                         } else {
@@ -164,7 +165,7 @@ export function activate(context: vscode.ExtensionContext) {
 
                 } catch (error: any) {
                     outputChannel.appendLine(`Error: ${error.message}`);
-                    panel.webview.postMessage({ command: 'loading', state: false });
+                    panel.webview.postMessage({ command: 'loading', state: false }); // ✅ FIX: Re-enable button on error
                     panel.webview.postMessage({ command: 'error', text: error.message });
                 }
             }
@@ -221,6 +222,26 @@ export function activate(context: vscode.ExtensionContext) {
     });
 
     context.subscriptions.push(disposable);
+}
+
+function getLanguageFromPath(filePath: string): string {
+    const ext = filePath.split('.').pop()?.toLowerCase();
+    switch (ext) {
+        case 'js': return 'JavaScript';
+        case 'ts': return 'TypeScript';
+        case 'py': return 'Python';
+        case 'c': return 'C';
+        case 'cpp': return 'C++';
+        case 'h': return 'C/C++ Header';
+        case 'cs': return 'C#';
+        case 'java': return 'Java';
+        case 'go': return 'Go';
+        case 'rs': return 'Rust';
+        case 'html': return 'HTML';
+        case 'css': return 'CSS';
+        case 'json': return 'JSON';
+        default: return 'Code';
+    }
 }
 
 export function deactivate() { }

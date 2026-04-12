@@ -152,7 +152,8 @@ function activate(context) {
                                 data: {
                                     path: filePath,
                                     newCode: newCode,
-                                    diff: diffResult
+                                    diff: diffResult,
+                                    language: getLanguageFromPath(filePath) // ✅ Detect language
                                 }
                             });
                         }
@@ -172,7 +173,7 @@ function activate(context) {
                 }
                 catch (error) {
                     outputChannel.appendLine(`Error: ${error.message}`);
-                    panel.webview.postMessage({ command: 'loading', state: false });
+                    panel.webview.postMessage({ command: 'loading', state: false }); // ✅ FIX: Re-enable button on error
                     panel.webview.postMessage({ command: 'error', text: error.message });
                 }
             }
@@ -218,6 +219,25 @@ function activate(context) {
         });
     });
     context.subscriptions.push(disposable);
+}
+function getLanguageFromPath(filePath) {
+    const ext = filePath.split('.').pop()?.toLowerCase();
+    switch (ext) {
+        case 'js': return 'JavaScript';
+        case 'ts': return 'TypeScript';
+        case 'py': return 'Python';
+        case 'c': return 'C';
+        case 'cpp': return 'C++';
+        case 'h': return 'C/C++ Header';
+        case 'cs': return 'C#';
+        case 'java': return 'Java';
+        case 'go': return 'Go';
+        case 'rs': return 'Rust';
+        case 'html': return 'HTML';
+        case 'css': return 'CSS';
+        case 'json': return 'JSON';
+        default: return 'Code';
+    }
 }
 function deactivate() { }
 //# sourceMappingURL=extension.js.map

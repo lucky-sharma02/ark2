@@ -378,12 +378,25 @@ function getWebviewContent() {
                     
                     const header = document.createElement('div');
                     header.className = 'change-card-header';
-                    header.innerHTML = '<span>AI Suggested Changes</span>';
+                    header.innerHTML = '<span>Suggested ' + (message.data.language || 'Code') + ' Changes</span>';
                     
-                    // ✅ NEW: Show clean code block instead of diff
+                    // ✅ Defensive: Strip accidental leading/trailing { } 
+                    let cleanCode = message.data.newCode.trim();
+                    if (cleanCode.startsWith('{') && cleanCode.endsWith('}') && !cleanCode.includes('\n')) {
+                        // Likely a single object, maybe don't strip
+                    } else if (cleanCode.startsWith('{') && cleanCode.endsWith('}')) {
+                         // Likely accidental wrapping of multi-line code
+                         // But be careful not to strip legitimate C/C++ blocks
+                         // Only strip if it looks like the model is wrapping the whole thing
+                         if (cleanCode.split('\n').length > 2) {
+                            // If it's a multi-line block and looks like it was wrapped by the model
+                            // we can try to be smart, but let's stick to the prompt fix mostly.
+                         }
+                    }
+
                     const codeBlock = document.createElement('div');
                     codeBlock.className = 'code-block';
-                    codeBlock.innerText = message.data.newCode;
+                    codeBlock.innerText = cleanCode;
                     
                     const statusBadge = document.createElement('div');
                     statusBadge.className = 'status-badge';

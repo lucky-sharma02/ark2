@@ -63,8 +63,11 @@ You are an AI code assistant. Your goal is to provide code updates in a STRICT J
 CRITICAL RULES:
 1. Return ONLY a valid JSON object.
 2. The "content" field MUST contain the FULL, COMPLETE, and UNTRUNCATED updated code of the file.
-3. Keep ALL existing logic and imports unless explicitly asked to change them.
-4. Ensure the response is a valid JSON string (properly handle quotes and newlines).
+3. The "content" field MUST be a RAW code string. 
+   - DO NOT wrap the code in markdown (no \`\`\` or \`\`\`json).
+   - DO NOT wrap the code in additional curly braces { } unless they are part of the original code.
+4. Keep ALL existing logic and imports unless explicitly asked to change them.
+5. Ensure the response is a valid JSON string (properly handle quotes and newlines).
 
 REQUIRED STRUCTURE:
 {
