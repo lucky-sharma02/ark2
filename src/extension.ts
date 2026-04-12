@@ -26,13 +26,15 @@ export function activate(context: vscode.ExtensionContext) {
     });
 
     const clearDecorations = () => {
-        // ✅ FIX: Use lastActiveEditor if activeTextEditor is null (sidebar focus)
         const editor = vscode.window.activeTextEditor || lastActiveEditor;
         if (editor) {
             editor.setDecorations(deletionDecorationType, []);
             editor.setDecorations(additionIndicatorDecorationType, []);
         }
     };
+
+    // ✅ Track original/final code for previews
+    const previewStates = new Map<string, { original: string, final: string }>();
 
     let disposable = vscode.commands.registerCommand('ollama-coder.open', () => {
         const panel = vscode.window.createWebviewPanel(
@@ -57,7 +59,6 @@ export function activate(context: vscode.ExtensionContext) {
                 let fileContent = "";
 
                 if (mode === "agent") {
-                    // ✅ FIX: Use lastActiveEditor if activeTextEditor is null (sidebar focus)
                     const editor = vscode.window.activeTextEditor || lastActiveEditor;
                     
                     if (!editor) {
@@ -69,19 +70,15 @@ export function activate(context: vscode.ExtensionContext) {
                     }
                     filePath = editor.document.uri.fsPath;
                     fileContent = editor.document.getText();
+                    
+                    // Clear any existing preview state for this file
+                    previewStates.delete(filePath);
                 }
 
                 panel.webview.postMessage({ command: 'loading', state: true });
 
                 try {
-                    const response = await generateCode(
-                        model,
-                        userPrompt,
-                        fileContent,
-                        filePath,
-                        mode
-                    );
-
+                    const response = await generateCode(model, userPrompt, fileContent, filePath, mode);
                     panel.webview.postMessage({ command: 'loading', state: false });
 
                     if (mode === "chat") {
@@ -96,34 +93,52 @@ export function activate(context: vscode.ExtensionContext) {
                     if (response.action === "write_file" && response.content) {
                         const newCode = response.content;
                         const diffResult = diff.diffLines(fileContent, newCode);
-
-                        // Check if there are ACTUAL differences (not just all 'unchanged')
                         const hasChanges = diffResult.some(part => part.added || part.removed);
 
                         if (hasChanges) {
-                            // Calculate decorations for the editor
+                            // ✅ PREVIEW GENERATION
+                            let previewText = "";
                             const deletions: vscode.Range[] = [];
                             const additions: vscode.Range[] = [];
-
                             let currentLine = 0;
+
                             diffResult.forEach((part) => {
+                                const lineCount = part.count || 0;
                                 if (part.removed) {
-                                    const startLine = currentLine;
-                                    const endLine = currentLine + (part.count || 0) - 1;
-                                    deletions.push(new vscode.Range(startLine, 0, endLine, 0));
-                                    currentLine += (part.count || 0);
+                                    deletions.push(new vscode.Range(currentLine, 0, currentLine + lineCount - 1, 0));
+                                    previewText += part.value;
+                                    currentLine += lineCount;
                                 } else if (part.added) {
-                                    const highlightLine = Math.max(0, currentLine - 1);
-                                    additions.push(new vscode.Range(highlightLine, 0, highlightLine, 0));
+                                    additions.push(new vscode.Range(currentLine, 0, currentLine + lineCount - 1, 0));
+                                    previewText += part.value;
+                                    currentLine += lineCount;
                                 } else {
-                                    currentLine += (part.count || 0);
+                                    previewText += part.value;
+                                    currentLine += lineCount;
                                 }
                             });
 
-                            const editor = vscode.window.activeTextEditor;
+                            // Store state
+                            previewStates.set(filePath, { original: fileContent, final: newCode });
+
+                            const editor = vscode.window.activeTextEditor || lastActiveEditor;
                             if (editor && editor.document.uri.fsPath === filePath) {
+                                // Apply Preview to File
+                                const document = editor.document;
+                                const fullRange = new vscode.Range(
+                                    document.lineAt(0).range.start,
+                                    document.lineAt(document.lineCount - 1).range.end
+                                );
+                                
+                                const edit = new vscode.WorkspaceEdit();
+                                edit.replace(document.uri, fullRange, previewText);
+                                await vscode.workspace.applyEdit(edit);
+
+                                // Apply Decorations to Preview
                                 editor.setDecorations(deletionDecorationType, deletions);
                                 editor.setDecorations(additionIndicatorDecorationType, additions);
+                                
+                                vscode.window.showWarningMessage("File is in PREVIEW mode. Apply or Cancel in the sidebar.");
                             }
 
                             panel.webview.postMessage({
@@ -135,7 +150,6 @@ export function activate(context: vscode.ExtensionContext) {
                                 }
                             });
                         } else {
-                            // No actual changes found in the content
                             panel.webview.postMessage({
                                 command: 'response',
                                 text: response.preview || "I've reviewed the code and no changes are needed."
@@ -156,7 +170,10 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             if (message.command === 'applyChanges') {
-                const { path, content } = message.data;
+                const { path } = message.data;
+                const state = previewStates.get(path);
+                if (!state) return;
+
                 try {
                     const uri = vscode.Uri.file(path);
                     const edit = new vscode.WorkspaceEdit();
@@ -165,17 +182,34 @@ export function activate(context: vscode.ExtensionContext) {
                         document.lineAt(0).range.start,
                         document.lineAt(document.lineCount - 1).range.end
                     );
-                    edit.replace(uri, fullRange, content);
+                    
+                    edit.replace(uri, fullRange, state.final);
                     await vscode.workspace.applyEdit(edit);
 
                     clearDecorations();
+                    previewStates.delete(path);
                     vscode.window.showInformationMessage("Changes applied!");
                 } catch (err: any) {
-                    vscode.window.showErrorMessage("Failed to apply changes: " + err.message);
+                    vscode.window.showErrorMessage("Failed to apply: " + err.message);
                 }
             }
 
             if (message.command === 'cancelChanges') {
+                const editor = vscode.window.activeTextEditor || lastActiveEditor;
+                if (!editor) return;
+                
+                const path = editor.document.uri.fsPath;
+                const state = previewStates.get(path);
+                if (state) {
+                    const edit = new vscode.WorkspaceEdit();
+                    const fullRange = new vscode.Range(
+                        editor.document.lineAt(0).range.start,
+                        editor.document.lineAt(editor.document.lineCount - 1).range.end
+                    );
+                    edit.replace(editor.document.uri, fullRange, state.original);
+                    vscode.workspace.applyEdit(edit);
+                    previewStates.delete(path);
+                }
                 clearDecorations();
             }
         });
