@@ -45,25 +45,26 @@ const deletionDecorationType = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
 });
 const additionIndicatorDecorationType = vscode.window.createTextEditorDecorationType({
-    border: '2px solid rgba(0, 255, 0, 0.5)',
+    backgroundColor: 'rgba(0, 255, 0, 0.2)', // ✅ GREEN BACKGROUND for additions
+    border: '1px solid rgba(0, 255, 0, 0.5)',
     isWholeLine: true,
 });
 function activate(context) {
     const outputChannel = vscode.window.createOutputChannel('Ollama Coder');
-    let currentDecorations = [];
-    const clearDecorations = () => {
-        const editor = vscode.window.activeTextEditor;
-        if (editor) {
-            editor.setDecorations(deletionDecorationType, []);
-            editor.setDecorations(additionIndicatorDecorationType, []);
-        }
-    };
     let lastActiveEditor = vscode.window.activeTextEditor;
     vscode.window.onDidChangeActiveTextEditor(editor => {
         if (editor) {
             lastActiveEditor = editor;
         }
     });
+    const clearDecorations = () => {
+        // ✅ FIX: Use lastActiveEditor if activeTextEditor is null (sidebar focus)
+        const editor = vscode.window.activeTextEditor || lastActiveEditor;
+        if (editor) {
+            editor.setDecorations(deletionDecorationType, []);
+            editor.setDecorations(additionIndicatorDecorationType, []);
+        }
+    };
     let disposable = vscode.commands.registerCommand('ollama-coder.open', () => {
         const panel = vscode.window.createWebviewPanel('ollamaCoder', 'Ollama Coder', vscode.ViewColumn.Two, {
             enableScripts: true,

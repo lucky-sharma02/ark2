@@ -131,6 +131,28 @@ export function getWebviewContent() {
     .diff-line.added .diff-prefix { color: var(--diff-add-text); }
     .diff-line.removed .diff-prefix { color: var(--diff-remove-text); }
 
+    .code-block {
+        background: var(--vscode-editor-background);
+        padding: 12px;
+        font-family: var(--vscode-editor-font-family, 'Courier New', Courier, monospace);
+        font-size: 12px;
+        overflow-x: auto;
+        white-space: pre;
+        border-bottom: 1px solid var(--assistant-msg-border);
+    }
+
+    .status-badge {
+        font-size: 11px;
+        font-weight: bold;
+        padding: 4px 8px;
+        border-radius: 4px;
+        margin-top: 8px;
+        display: none;
+    }
+
+    .status-badge.applied { background: var(--diff-add-bg); color: var(--diff-add-text); display: inline-block; }
+    .status-badge.cancelled { background: var(--diff-remove-bg); color: var(--diff-remove-text); display: inline-block; }
+
     .action-buttons {
         padding: 10px;
         display: flex;
@@ -355,6 +377,14 @@ export function getWebviewContent() {
                     header.className = 'change-card-header';
                     header.innerHTML = '<span>AI Suggested Changes</span>';
                     
+                    // ✅ NEW: Show clean code block instead of diff
+                    const codeBlock = document.createElement('div');
+                    codeBlock.className = 'code-block';
+                    codeBlock.innerText = message.data.newCode;
+                    
+                    const statusBadge = document.createElement('div');
+                    statusBadge.className = 'status-badge';
+                    
                     const footer = document.createElement('div');
                     footer.className = 'action-buttons';
                     
@@ -369,7 +399,11 @@ export function getWebviewContent() {
                                 content: message.data.newCode
                             }
                         });
-                        msgDiv.remove();
+                        
+                        // ✅ PERSISTENCE: Hide buttons, show status
+                        footer.style.display = 'none';
+                        statusBadge.innerText = 'Changes Applied ✅';
+                        statusBadge.className = 'status-badge applied';
                     };
                     
                     const cancelBtn = document.createElement('button');
@@ -377,29 +411,23 @@ export function getWebviewContent() {
                     cancelBtn.innerText = 'Cancel';
                     cancelBtn.onclick = () => {
                         vscode.postMessage({ command: 'cancelChanges' });
-                        msgDiv.remove();
+                        
+                        // ✅ PERSISTENCE: Hide buttons, show status
+                        footer.style.display = 'none';
+                        statusBadge.innerText = 'Changes Cancelled ❌';
+                        statusBadge.className = 'status-badge cancelled';
                     };
                     
                     footer.appendChild(applyBtn);
                     footer.appendChild(cancelBtn);
-                    
-                    // Render diff safely
-                    let diffView;
-                    try {
-                        console.info("Rendering diff...");
-                        diffView = renderDiff(message.data.diff);
-                    } catch (e) {
-                        console.error("Diff render failed:", e);
-                        diffView = document.createElement('div');
-                        diffView.innerText = 'Error rendering diff: ' + e.message;
-                    }
 
                     card.appendChild(header);
-                    card.appendChild(diffView);
+                    card.appendChild(codeBlock); // Use codeBlock instead of diffView
                     card.appendChild(footer);
                     
                     msgDiv.appendChild(roleDiv);
                     msgDiv.appendChild(card);
+                    msgDiv.appendChild(statusBadge);
                     chatContainer.appendChild(msgDiv);
                     
                     scrollToBottom();
