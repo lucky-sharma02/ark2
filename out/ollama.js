@@ -39,11 +39,13 @@ const http = __importStar(require("http"));
 // SAFE JSON EXTRACTION HELPER
 // ------------------------------
 function extractJSON(text) {
-    const match = text.match(/\{[\s\S]*\}/);
-    if (match) {
-        return match[0];
+    // Try to find the first '{' and the last '}'
+    const startIdx = text.indexOf('{');
+    const endIdx = text.lastIndexOf('}');
+    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+        return text.substring(startIdx, endIdx + 1);
     }
-    // Fallback if no robust JSON signature
+    // Fallback if no JSON-like characters found
     let cleaned = text.trim();
     cleaned = cleaned.replace(/```json/g, '');
     cleaned = cleaned.replace(/```/g, '');
@@ -71,33 +73,32 @@ You are a helpful AI assistant.
     // =========================
     else {
         systemPrompt = `
-You are an AI code assistant.
+You are an AI code assistant. Your goal is to provide code updates in a STRICT JSON format.
 
 CRITICAL RULES:
-- Return ONLY valid JSON
-- NO markdown
-- NO explanations outside JSON
+1. Return ONLY a valid JSON object.
+2. The "content" field MUST contain the FULL, COMPLETE, and UNTRUNCATED updated code of the file.
+3. Keep ALL existing logic and imports unless explicitly asked to change them.
+4. Ensure the response is a valid JSON string (properly handle quotes and newlines).
 
-FORMAT:
+REQUIRED STRUCTURE:
 {
-  "action": "write_file" | "no_op",
+  "action": "write_file",
   "path": "${filePath}",
   "content": "<full updated code>",
-  "reason": "<short reason>",
-  "preview": "<simple explanation>"
+  "reason": "<short explanation>",
+  "preview": "<user-friendly summary>"
 }
 
-RULES:
-- Always return FULL updated code in "content"
-- If no changes → action = "no_op"
-- Keep "preview" short and user-friendly
+If no changes are needed, return "action": "no_op".
 `;
     }
     const requestBody = JSON.stringify({
         model,
         prompt: userPrompt,
         system: systemPrompt,
-        stream: false
+        stream: false,
+        format: mode === "agent" ? "json" : undefined // ✅ ONLY FORCE JSON IN AGENT MODE
     });
     return new Promise((resolve, reject) => {
         const req = http.request({
@@ -109,7 +110,7 @@ RULES:
                 'Content-Type': 'application/json',
                 'Content-Length': Buffer.byteLength(requestBody)
             },
-            timeout: 60000 // ✅ 60 sec timeout (IMPORTANT FIX)
+            timeout: 60000 // ✅ 60 sec timeout
         }, (res) => {
             let data = '';
             res.on('data', (chunk) => {
@@ -123,40 +124,72 @@ RULES:
                     }
                     const jsonResponse = JSON.parse(data);
                     let outputStr = (jsonResponse.response || "").trim();
-                    outputStr = extractJSON(outputStr);
                     // =========================
-                    // CHAT MODE
+                    // CHAT MODE (with Sanitization)
                     // =========================
                     if (mode === "chat") {
-                        resolve(outputStr);
+                        // If model accidentally returns JSON in chat mode, extract the text
+                        if (outputStr.startsWith('{') && outputStr.endsWith('}')) {
+                            try {
+                                const parsed = JSON.parse(outputStr);
+                                resolve(parsed.response || parsed.message || parsed.text || outputStr);
+                            }
+                            catch {
+                                resolve(outputStr); // Return raw if parse fails
+                            }
+                        }
+                        else {
+                            resolve(outputStr);
+                        }
                         return;
                     }
                     // =========================
                     // AGENT MODE PARSE SAFELY
                     // =========================
+                    let result;
                     try {
-                        const result = JSON.parse(outputStr);
-                        // Validate structure strictly
-                        if (!result ||
-                            !result.action ||
-                            !result.content ||
-                            !result.path) {
-                            throw new Error("Invalid JSON structure");
+                        // First attempt: Standard parse
+                        const cleanedOutput = extractJSON(outputStr);
+                        result = JSON.parse(cleanedOutput);
+                    }
+                    catch (primaryError) {
+                        console.error("Primary JSON parse failed, attempting defensive correction...", primaryError);
+                        try {
+                            // Defensive: Try to fix unescaped newlines in "content" field
+                            let corrected = outputStr;
+                            const contentMatch = corrected.match(/"content":\s*"([\s\S]*?)"\s*(?:,|\})/);
+                            if (contentMatch) {
+                                const rawCode = contentMatch[1];
+                                if (rawCode.includes('\n')) {
+                                    const escapedCode = rawCode.replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+                                    corrected = corrected.replace(rawCode, escapedCode);
+                                }
+                            }
+                            result = JSON.parse(extractJSON(corrected));
                         }
-                        resolve(result);
+                        catch (secondaryError) {
+                            // Ultimate Fallback: Create a valid "no_op" response
+                            result = {
+                                action: "no_op",
+                                path: filePath,
+                                content: fileContent,
+                                reason: "Model output was malformed and could not be recovered.",
+                                preview: "Error: The AI model returned an invalid response format."
+                            };
+                        }
                     }
-                    catch (err) {
-                        // =========================
-                        // SAFE FALLBACK (IMPORTANT)
-                        // =========================
-                        resolve({
-                            action: "no_op",
-                            path: filePath,
-                            content: fileContent,
-                            reason: "Model returned invalid JSON",
-                            preview: outputStr || "No valid output"
-                        });
+                    // Final validation of structure
+                    if (!result || typeof result !== 'object') {
+                        result = { action: "no_op", path: filePath, content: fileContent, reason: "Invalid object returned", preview: "Error" };
                     }
+                    // Ensure missing fields don't cause UI crashes
+                    resolve({
+                        action: result.action === "write_file" ? "write_file" : "no_op",
+                        path: result.path || filePath,
+                        content: result.content || fileContent,
+                        reason: result.reason || "No reason provided",
+                        preview: result.preview || "No preview available"
+                    });
                 }
                 catch (e) {
                     reject(new Error(`Parse error: ${e.message}`));

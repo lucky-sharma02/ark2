@@ -58,6 +58,12 @@ function activate(context) {
             editor.setDecorations(additionIndicatorDecorationType, []);
         }
     };
+    let lastActiveEditor = vscode.window.activeTextEditor;
+    vscode.window.onDidChangeActiveTextEditor(editor => {
+        if (editor) {
+            lastActiveEditor = editor;
+        }
+    });
     let disposable = vscode.commands.registerCommand('ollama-coder.open', () => {
         const panel = vscode.window.createWebviewPanel('ollamaCoder', 'Ollama Coder', vscode.ViewColumn.Two, {
             enableScripts: true,
@@ -68,15 +74,16 @@ function activate(context) {
             if (message.command === 'sendMessage') {
                 const userPrompt = message.text;
                 const mode = message.model;
-                const model = "llama3.2:latest"; // In a real app this would be configurable
+                const model = "llama3.2:latest";
                 let filePath = "";
                 let fileContent = "";
                 if (mode === "agent") {
-                    const editor = vscode.window.activeTextEditor;
+                    // ✅ FIX: Use lastActiveEditor if activeTextEditor is null (sidebar focus)
+                    const editor = vscode.window.activeTextEditor || lastActiveEditor;
                     if (!editor) {
                         panel.webview.postMessage({
                             command: 'error',
-                            text: 'Please open a file to use Agent Mode.'
+                            text: 'Please focus a file first to use Agent Mode.'
                         });
                         return;
                     }
@@ -98,43 +105,49 @@ function activate(context) {
                     if (response.action === "write_file" && response.content) {
                         const newCode = response.content;
                         const diffResult = diff.diffLines(fileContent, newCode);
-                        // Calculate decorations for the editor
-                        const deletions = [];
-                        const additions = [];
-                        let currentLine = 0;
-                        diffResult.forEach((part) => {
-                            if (part.removed) {
-                                // Add deletion highlight
-                                const startLine = currentLine;
-                                const endLine = currentLine + (part.count || 0) - 1;
-                                deletions.push(new vscode.Range(startLine, 0, endLine, 0));
-                                currentLine += (part.count || 0);
+                        // Check if there are ACTUAL differences (not just all 'unchanged')
+                        const hasChanges = diffResult.some(part => part.added || part.removed);
+                        if (hasChanges) {
+                            // Calculate decorations for the editor
+                            const deletions = [];
+                            const additions = [];
+                            let currentLine = 0;
+                            diffResult.forEach((part) => {
+                                if (part.removed) {
+                                    const startLine = currentLine;
+                                    const endLine = currentLine + (part.count || 0) - 1;
+                                    deletions.push(new vscode.Range(startLine, 0, endLine, 0));
+                                    currentLine += (part.count || 0);
+                                }
+                                else if (part.added) {
+                                    const highlightLine = Math.max(0, currentLine - 1);
+                                    additions.push(new vscode.Range(highlightLine, 0, highlightLine, 0));
+                                }
+                                else {
+                                    currentLine += (part.count || 0);
+                                }
+                            });
+                            const editor = vscode.window.activeTextEditor;
+                            if (editor && editor.document.uri.fsPath === filePath) {
+                                editor.setDecorations(deletionDecorationType, deletions);
+                                editor.setDecorations(additionIndicatorDecorationType, additions);
                             }
-                            else if (part.added) {
-                                // For additions, we highlight the insertion point (the line before or after)
-                                // We'll highlight the line at currentLine (which is the first line after added block)
-                                // or currentLine - 1 if at the end of file.
-                                const highlightLine = Math.max(0, currentLine - 1);
-                                additions.push(new vscode.Range(highlightLine, 0, highlightLine, 0));
-                                // currentLine doesn't advance for additions in the OLD file context
-                            }
-                            else {
-                                currentLine += (part.count || 0);
-                            }
-                        });
-                        const editor = vscode.window.activeTextEditor;
-                        if (editor && editor.document.uri.fsPath === filePath) {
-                            editor.setDecorations(deletionDecorationType, deletions);
-                            editor.setDecorations(additionIndicatorDecorationType, additions);
+                            panel.webview.postMessage({
+                                command: 'confirm',
+                                data: {
+                                    path: filePath,
+                                    newCode: newCode,
+                                    diff: diffResult
+                                }
+                            });
                         }
-                        panel.webview.postMessage({
-                            command: 'confirm',
-                            data: {
-                                path: filePath,
-                                newCode: newCode,
-                                diff: diffResult
-                            }
-                        });
+                        else {
+                            // No actual changes found in the content
+                            panel.webview.postMessage({
+                                command: 'response',
+                                text: response.preview || "I've reviewed the code and no changes are needed."
+                            });
+                        }
                     }
                     else {
                         panel.webview.postMessage({

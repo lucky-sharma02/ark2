@@ -267,9 +267,14 @@ export function getWebviewContent() {
             const container = document.createElement('div');
             container.className = 'diff-viewer';
             
+            if (!diff || !Array.isArray(diff)) {
+                container.innerText = 'No diff available.';
+                return container;
+            }
+
             diff.forEach(part => {
                 const lines = part.value.split('\n');
-                if (lines[lines.length - 1] === '') lines.pop();
+                if (lines[lines.length - 1] === '') lines.pop(); // Remove trailing empty line
                 
                 lines.forEach(line => {
                     const lineDiv = document.createElement('div');
@@ -316,7 +321,15 @@ export function getWebviewContent() {
             const message = event.data;
             switch (message.command) {
                 case 'response':
-                    addMessage('Assistant', message.text, 'assistant');
+                    // Defensive: If model returned raw JSON in response command, strip it
+                    let displayText = message.text;
+                    if (typeof displayText === 'string' && displayText.startsWith('{') && displayText.endsWith('}')) {
+                        try {
+                            const p = JSON.parse(displayText);
+                            displayText = p.response || p.preview || p.text || displayText;
+                        } catch (e) {}
+                    }
+                    addMessage('Assistant', displayText, 'assistant');
                     break;
                 case 'error':
                     addMessage('Error', message.text, 'assistant');
@@ -326,6 +339,15 @@ export function getWebviewContent() {
                     sendButton.disabled = message.state;
                     break;
                 case 'confirm':
+                    console.info("Confirm message received:", message.data);
+                    
+                    const msgDiv = document.createElement('div');
+                    msgDiv.className = 'message assistant';
+                    
+                    const roleDiv = document.createElement('div');
+                    roleDiv.className = 'message-role';
+                    roleDiv.innerText = 'Assistant';
+                    
                     const card = document.createElement('div');
                     card.className = 'change-card';
                     
@@ -333,14 +355,13 @@ export function getWebviewContent() {
                     header.className = 'change-card-header';
                     header.innerHTML = '<span>AI Suggested Changes</span>';
                     
-                    const diffView = renderDiff(message.data.diff);
-                    
                     const footer = document.createElement('div');
                     footer.className = 'action-buttons';
                     
                     const applyBtn = document.createElement('button');
                     applyBtn.innerText = 'Apply Changes';
                     applyBtn.onclick = () => {
+                        console.info("Applying changes for:", message.data.path);
                         vscode.postMessage({
                             command: 'applyChanges',
                             data: {
@@ -348,7 +369,7 @@ export function getWebviewContent() {
                                 content: message.data.newCode
                             }
                         });
-                        card.remove();
+                        msgDiv.remove();
                     };
                     
                     const cancelBtn = document.createElement('button');
@@ -356,17 +377,31 @@ export function getWebviewContent() {
                     cancelBtn.innerText = 'Cancel';
                     cancelBtn.onclick = () => {
                         vscode.postMessage({ command: 'cancelChanges' });
-                        card.remove();
+                        msgDiv.remove();
                     };
                     
                     footer.appendChild(applyBtn);
                     footer.appendChild(cancelBtn);
                     
+                    // Render diff safely
+                    let diffView;
+                    try {
+                        console.info("Rendering diff...");
+                        diffView = renderDiff(message.data.diff);
+                    } catch (e) {
+                        console.error("Diff render failed:", e);
+                        diffView = document.createElement('div');
+                        diffView.innerText = 'Error rendering diff: ' + e.message;
+                    }
+
                     card.appendChild(header);
                     card.appendChild(diffView);
                     card.appendChild(footer);
                     
-                    chatContainer.appendChild(card);
+                    msgDiv.appendChild(roleDiv);
+                    msgDiv.appendChild(card);
+                    chatContainer.appendChild(msgDiv);
+                    
                     scrollToBottom();
                     break;
             }
