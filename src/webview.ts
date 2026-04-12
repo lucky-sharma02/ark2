@@ -1,0 +1,377 @@
+export function getWebviewContent() {
+    return String.raw`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ollama Coder</title>
+<style>
+    :root {
+        --chat-bg: var(--vscode-sideBar-background);
+        --user-msg-bg: var(--vscode-button-background);
+        --user-msg-fg: var(--vscode-button-foreground);
+        --assistant-msg-bg: var(--vscode-editorHoverWidget-background);
+        --assistant-msg-border: var(--vscode-editorHoverWidget-border);
+        --diff-add-bg: rgba(40, 167, 69, 0.2);
+        --diff-remove-bg: rgba(220, 53, 69, 0.2);
+        --diff-add-text: #28a745;
+        --diff-remove-text: #dc3545;
+    }
+
+    body {
+        font-family: var(--vscode-font-family);
+        color: var(--vscode-editor-foreground);
+        background-color: var(--chat-bg);
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+    }
+
+    #chat-container {
+        flex-grow: 1;
+        overflow-y: auto;
+        padding: 15px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        scroll-behavior: smooth;
+    }
+
+    .message {
+        padding: 12px 16px;
+        border-radius: 8px;
+        max-width: 85%;
+        line-height: 1.5;
+        font-size: 13px;
+        position: relative;
+    }
+
+    .message-role {
+        font-size: 10px;
+        font-weight: bold;
+        text-transform: uppercase;
+        margin-bottom: 4px;
+        opacity: 0.6;
+    }
+
+    .user {
+        background: var(--user-msg-bg);
+        color: var(--user-msg-fg);
+        align-self: flex-end;
+        border-bottom-right-radius: 2px;
+    }
+
+    .assistant {
+        background: var(--assistant-msg-bg);
+        border: 1px solid var(--assistant-msg-border);
+        align-self: flex-start;
+        border-bottom-left-radius: 2px;
+    }
+
+    .change-card {
+        background: var(--vscode-editor-background);
+        border: 1px solid var(--assistant-msg-border);
+        border-radius: 8px;
+        margin-top: 10px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+    }
+
+    .change-card-header {
+        padding: 8px 12px;
+        background: var(--vscode-editorHoverWidget-background);
+        border-bottom: 1px solid var(--assistant-msg-border);
+        font-weight: bold;
+        font-size: 11px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+
+    .diff-viewer {
+        font-family: var(--vscode-editor-font-family, 'Courier New', Courier, monospace);
+        font-size: 12px;
+        overflow-x: auto;
+        max-height: 400px;
+        white-space: pre;
+        padding: 0;
+    }
+
+    .diff-line {
+        display: flex;
+        padding: 0 8px;
+        min-height: 18px;
+    }
+
+    .diff-line.added { background-color: var(--diff-add-bg); }
+    .diff-line.removed { background-color: var(--diff-remove-bg); }
+    
+    .line-number {
+        width: 30px;
+        text-align: right;
+        padding-right: 10px;
+        opacity: 0.5;
+        user-select: none;
+    }
+
+    .line-content {
+        flex-grow: 1;
+    }
+
+    .diff-prefix {
+        width: 15px;
+        display: inline-block;
+        font-weight: bold;
+    }
+
+    .diff-line.added .diff-prefix { color: var(--diff-add-text); }
+    .diff-line.removed .diff-prefix { color: var(--diff-remove-text); }
+
+    .action-buttons {
+        padding: 10px;
+        display: flex;
+        gap: 8px;
+        background: var(--vscode-editor-background);
+    }
+
+    button {
+        background: var(--vscode-button-background);
+        color: var(--vscode-button-foreground);
+        border: none;
+        padding: 6px 12px;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 500;
+    }
+
+    button:hover { background: var(--vscode-button-hoverBackground); }
+    button.secondary {
+        background: var(--vscode-button-secondaryBackground);
+        color: var(--vscode-button-secondaryForeground);
+    }
+    button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
+
+    #input-container {
+        padding: 15px;
+        border-top: 1px solid var(--assistant-msg-border);
+        background: var(--chat-bg);
+    }
+
+    textarea {
+        width: 100%;
+        box-sizing: border-box;
+        background: var(--vscode-input-background);
+        color: var(--vscode-input-foreground);
+        border: 1px solid var(--vscode-input-border);
+        border-radius: 4px;
+        padding: 8px;
+        resize: vertical;
+        min-height: 60px;
+        font-family: inherit;
+        font-size: 13px;
+        outline: none;
+    }
+
+    textarea:focus { border-color: var(--vscode-focusBorder); }
+
+    .controls {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-top: 8px;
+    }
+
+    select {
+        background: var(--vscode-dropdown-background);
+        color: var(--vscode-dropdown-foreground);
+        border: 1px solid var(--vscode-dropdown-border);
+        border-radius: 4px;
+        padding: 4px;
+        font-size: 11px;
+    }
+
+    #loading {
+        display: none;
+        padding: 0 15px 10px;
+        font-size: 11px;
+        font-style: italic;
+        opacity: 0.7;
+    }
+
+    .loading-spinner {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        border: 2px solid rgba(255,255,255,.3);
+        border-radius: 50%;
+        border-top-color: #fff;
+        animation: spin 1s ease-in-out infinite;
+        margin-right: 8px;
+    }
+
+    @keyframes spin {
+        to { transform: rotate(360deg); }
+    }
+</style>
+</head>
+<body>
+    <div id="chat-container"></div>
+    <div id="loading"><span class="loading-spinner"></span>AI is thinking...</div>
+    <div id="input-container">
+        <textarea id="prompt-input" placeholder="Ask a question or describe changes..."></textarea>
+        <div class="controls">
+            <select id="mode-select">
+                <option value="chat">Chat Mode</option>
+                <option value="agent">Agent Mode (Refactor)</option>
+            </select>
+            <button id="send-button">Send</button>
+        </div>
+    </div>
+
+    <script>
+        const vscode = acquireVsCodeApi();
+        const chatContainer = document.getElementById('chat-container');
+        const promptInput = document.getElementById('prompt-input');
+        const sendButton = document.getElementById('send-button');
+        const modeSelect = document.getElementById('mode-select');
+        const loadingIndicator = document.getElementById('loading');
+
+        function scrollToBottom() {
+            chatContainer.scrollTop = chatContainer.scrollHeight;
+        }
+
+        function addMessage(role, text, type) {
+            const msgDiv = document.createElement('div');
+            msgDiv.className = 'message ' + type;
+            
+            const roleDiv = document.createElement('div');
+            roleDiv.className = 'message-role';
+            roleDiv.innerText = role;
+            
+            const textDiv = document.createElement('div');
+            textDiv.innerText = text;
+            
+            msgDiv.appendChild(roleDiv);
+            msgDiv.appendChild(textDiv);
+            chatContainer.appendChild(msgDiv);
+            scrollToBottom();
+            return msgDiv;
+        }
+
+        function renderDiff(diff) {
+            const container = document.createElement('div');
+            container.className = 'diff-viewer';
+            
+            diff.forEach(part => {
+                const lines = part.value.split('\n');
+                if (lines[lines.length - 1] === '') lines.pop();
+                
+                lines.forEach(line => {
+                    const lineDiv = document.createElement('div');
+                    lineDiv.className = 'diff-line' + (part.added ? ' added' : part.removed ? ' removed' : '');
+                    
+                    const prefix = document.createElement('span');
+                    prefix.className = 'diff-prefix';
+                    prefix.innerText = part.added ? '+' : part.removed ? '-' : ' ';
+                    
+                    const content = document.createElement('span');
+                    content.className = 'line-content';
+                    content.innerText = line;
+                    
+                    lineDiv.appendChild(prefix);
+                    lineDiv.appendChild(content);
+                    container.appendChild(lineDiv);
+                });
+            });
+            
+            return container;
+        }
+
+        sendButton.onclick = () => {
+            const text = promptInput.value.trim();
+            if (!text) return;
+
+            addMessage('You', text, 'user');
+            vscode.postMessage({
+                command: 'sendMessage',
+                text: text,
+                model: modeSelect.value
+            });
+            promptInput.value = '';
+        };
+
+        promptInput.onkeydown = (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendButton.click();
+            }
+        };
+
+        window.addEventListener('message', event => {
+            const message = event.data;
+            switch (message.command) {
+                case 'response':
+                    addMessage('Assistant', message.text, 'assistant');
+                    break;
+                case 'error':
+                    addMessage('Error', message.text, 'assistant');
+                    break;
+                case 'loading':
+                    loadingIndicator.style.display = message.state ? 'block' : 'none';
+                    sendButton.disabled = message.state;
+                    break;
+                case 'confirm':
+                    const card = document.createElement('div');
+                    card.className = 'change-card';
+                    
+                    const header = document.createElement('div');
+                    header.className = 'change-card-header';
+                    header.innerHTML = '<span>AI Suggested Changes</span>';
+                    
+                    const diffView = renderDiff(message.data.diff);
+                    
+                    const footer = document.createElement('div');
+                    footer.className = 'action-buttons';
+                    
+                    const applyBtn = document.createElement('button');
+                    applyBtn.innerText = 'Apply Changes';
+                    applyBtn.onclick = () => {
+                        vscode.postMessage({
+                            command: 'applyChanges',
+                            data: {
+                                path: message.data.path,
+                                content: message.data.newCode
+                            }
+                        });
+                        card.remove();
+                    };
+                    
+                    const cancelBtn = document.createElement('button');
+                    cancelBtn.className = 'secondary';
+                    cancelBtn.innerText = 'Cancel';
+                    cancelBtn.onclick = () => {
+                        vscode.postMessage({ command: 'cancelChanges' });
+                        card.remove();
+                    };
+                    
+                    footer.appendChild(applyBtn);
+                    footer.appendChild(cancelBtn);
+                    
+                    card.appendChild(header);
+                    card.appendChild(diffView);
+                    card.appendChild(footer);
+                    
+                    chatContainer.appendChild(card);
+                    scrollToBottom();
+                    break;
+            }
+        });
+    </script>
+</body>
+</html>`;
+}

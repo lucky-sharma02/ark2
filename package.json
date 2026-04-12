@@ -1,0 +1,34 @@
+{
+  "name": "ollama-coder",
+  "displayName": "Ollama Coder",
+  "description": "AI-powered code assistant using local Ollama",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ollama-coder.open",
+        "title": "Open Ollama Coder"
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^18.19.130",
+    "@types/vscode": "^1.115.0",
+    "typescript": "^5.1.3"
+  },
+  "dependencies": {
+    "diff": "^8.0.4"
+  }
+}
