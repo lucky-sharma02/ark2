@@ -73,7 +73,7 @@ async function initRAG(workspaceRoot) {
         if (vectorStore.entries.length > 0) {
             ragReady = true; // Cached vectors / keyword fallback still usable
         }
-        vscode.window.showWarningMessage('Ollama Coder RAG: "nomic-embed-text" not detected (or Ollama is stopped). ' +
+        vscode.window.showWarningMessage('Ark Coder RAG: "nomic-embed-text" not detected (or Ollama is stopped). ' +
             'Start Ollama & run `ollama pull nomic-embed-text` for full semantic search.');
         return;
     }
@@ -99,7 +99,7 @@ async function initRAG(workspaceRoot) {
     }
     await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification,
-        title: `Ollama Coder: Indexing ${changedFiles.length} file(s) for RAG...`,
+        title: `Ark Coder: Indexing ${changedFiles.length} file(s) for RAG...`,
         cancellable: false
     }, async (progress) => {
         let done = 0;

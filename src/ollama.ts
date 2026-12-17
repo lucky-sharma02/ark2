@@ -94,9 +94,17 @@ export async function listInstalledModels(): Promise<OllamaModelInfo[]> {
 // ------------------------------
 // SAFE CODE BLOCK & JSON HELPERS
 // ------------------------------
+function stripThinkTags(text: string): string {
+    return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
 function extractCodeBlock(text: string): string | null {
-    const match = text.match(/```(?:\w+)?\s*\r?\n([\s\S]*?)```/);
-    return match ? match[1].trimEnd() : null;
+    // Match fenced code block with or without language tag and optional whitespace
+    const match = text.match(/```(?:[a-zA-Z0-9_+-]*)[ \t]*\r?\n?([\s\S]*?)```/);
+    if (match && match[1].trim().length > 0) {
+        return match[1].trim();
+    }
+    return null;
 }
 
 function extractSummary(text: string): string {
@@ -128,7 +136,8 @@ export async function generateCode(
     filePath: string,
     mode: string,
     ragContext: string = '',
-    onToken?: (token: string) => void
+    onToken?: (token: string) => void,
+    signal?: AbortSignal
 ): Promise<any> {
 
     const trivialChat = mode === 'chat' && isTrivialPrompt(userPrompt);
@@ -138,47 +147,41 @@ export async function generateCode(
     // CHAT MODE
     // =========================
     if (mode === "chat") {
-        systemPrompt = `You are a helpful AI assistant for coding.
-- Answer in plain text
-- DO NOT return JSON
-- Be concise and clear
-- If code or repository context is provided, use it to answer accurately`;
+        systemPrompt = `You are a concise AI coding assistant.
+- Answer in plain text, briefly (3-5 sentences unless code is asked).
+- DO NOT return JSON.`;
     }
     // =========================
     // AGENT MODE
     // =========================
     else {
-        systemPrompt = `You are an expert code debugger and refactoring assistant.
-Carefully check the code for bugs, runtime errors (like NameError, undefined functions, wrong order, duplicate definitions, syntax errors), and the user's request.
-Reply in this EXACT format:
-SUMMARY: <short 1-line description of what you fixed>
-\`\`\`
-<complete corrected file code>
-\`\`\`
-Only if the code has zero bugs and already satisfies the request, reply:
-NO_CHANGES: <short reason>`;
+        systemPrompt = `You are a strict code editor.
+Fix any bugs or apply the requested edit to the code.
+Output ONLY the complete updated file inside a single \`\`\` code block.
+Do NOT write explanations or summaries outside the code block.`;
     }
 
     let finalPrompt = userPrompt;
     if (mode === "agent") {
-        finalPrompt = `File: ${filePath}\n\nCurrent Code:\n\`\`\`\n${fileContent}\n\`\`\`${ragContext}\n\nUser Request: ${userPrompt}\n\nFix any bugs/errors and output the complete corrected code:`;
+        finalPrompt = `File: ${filePath}\n\nCode:\n\`\`\`\n${fileContent}\n\`\`\`${ragContext}\n\nTask: ${userPrompt}\n\nReturn ONLY the complete updated code inside \`\`\`:`;
     } else if (mode === "chat" && !trivialChat) {
         const parts: string[] = [];
         if (fileContent) {
             const fileName = filePath.split(/[\\/]/).pop() || filePath;
-            // Cap active file snippet in chat mode to keep prompt eval fast on 8 GB RAM
-            const trimmedCode = fileContent.length > 6000 ? fileContent.slice(0, 6000) + '\n// ... (truncated)' : fileContent;
-            parts.push(`Currently open file: ${fileName}\n\n\`\`\`\n${trimmedCode}\n\`\`\``);
+            const trimmedCode = fileContent.length > 4000 ? fileContent.slice(0, 4000) + '\n// ... (truncated)' : fileContent;
+            parts.push(`Open file: ${fileName}\n\`\`\`\n${trimmedCode}\n\`\`\``);
         }
         if (ragContext) {
             parts.push(ragContext.trim());
         }
-        parts.push(`User question: ${userPrompt}`);
+        parts.push(`Question: ${userPrompt}`);
         finalPrompt = parts.join('\n\n');
     }
 
-    const useStreaming = mode === 'chat' && typeof onToken === 'function';
-    const dynamicNumCtx = finalPrompt.length > 5000 ? 4096 : 2048;
+    // Always stream HTTP response from Ollama so socket never idles out on slow CPUs
+    const useStreaming = true;
+    const dynamicNumCtx = finalPrompt.length > 3500 ? 2048 : 1024;
+    const maxTokens = trivialChat ? 80 : (mode === 'agent' ? 768 : 512);
 
     const requestBody = JSON.stringify({
         model,
@@ -189,12 +192,31 @@ NO_CHANGES: <short reason>`;
         options: {
             temperature: mode === "agent" ? 0.1 : 0.2,
             num_ctx: dynamicNumCtx,
-            num_predict: trivialChat ? 128 : 1024,
+            num_predict: maxTokens,
             top_p: 0.9
         }
     });
 
     return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new Error('Generation stopped by user.'));
+            return;
+        }
+
+        let settled = false;
+        const finishResolve = (val: any) => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener('abort', onAbort);
+            resolve(val);
+        };
+        const finishReject = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener('abort', onAbort);
+            reject(err);
+        };
+
         const req = http.request(
             {
                 hostname: OLLAMA_HOST,
@@ -212,146 +234,136 @@ NO_CHANGES: <short reason>`;
                     let errData = '';
                     res.on('data', c => { errData += c; });
                     res.on('end', () => {
-                        reject(new Error(`Ollama error ${res.statusCode}: ${errData}`));
+                        finishReject(new Error(`Ollama error ${res.statusCode}: ${errData}`));
                     });
                     return;
                 }
 
                 // =========================
-                // STREAMING CHAT MODE
+                // STREAMING RESPONSE (CHAT + AGENT)
                 // =========================
-                if (useStreaming) {
-                    let buffer = '';
-                    let fullText = '';
+                let buffer = '';
+                let fullText = '';
 
-                    res.on('data', (chunk: Buffer) => {
-                        buffer += chunk.toString('utf-8');
-                        const lines = buffer.split('\n');
-                        buffer = lines.pop() || '';
+                const parseAndFinish = () => {
+                    const outputStr = stripThinkTags(fullText.trim());
 
-                        for (const line of lines) {
-                            const trimmed = line.trim();
-                            if (!trimmed) continue;
+                    if (mode === "chat") {
+                        if (outputStr.startsWith('{') && outputStr.endsWith('}')) {
                             try {
-                                const obj = JSON.parse(trimmed);
-                                if (obj.response) {
-                                    fullText += obj.response;
-                                    onToken!(obj.response);
-                                }
-                            } catch {
-                                // Ignore partial JSON lines
-                            }
-                        }
-                    });
-
-                    res.on('end', () => {
-                        if (buffer.trim()) {
-                            try {
-                                const obj = JSON.parse(buffer.trim());
-                                if (obj.response) {
-                                    fullText += obj.response;
-                                    onToken!(obj.response);
-                                }
+                                const parsed = JSON.parse(outputStr);
+                                finishResolve(parsed.response || parsed.message || parsed.text || outputStr);
+                                return;
                             } catch { }
                         }
-                        resolve(fullText.trim() || 'Done');
-                    });
-                    return;
-                }
+                        finishResolve(outputStr || 'Done');
+                        return;
+                    }
 
-                // =========================
-                // NON-STREAMING (AGENT / FALLBACK CHAT)
-                // =========================
-                let data = '';
-                res.on('data', (chunk) => { data += chunk; });
-                res.on('end', () => {
-                    try {
-                        const jsonResponse = JSON.parse(data);
-                        let outputStr = (jsonResponse.response || "").trim();
-
-                        if (mode === "chat") {
-                            if (outputStr.startsWith('{') && outputStr.endsWith('}')) {
-                                try {
-                                    const parsed = JSON.parse(outputStr);
-                                    resolve(parsed.response || parsed.message || parsed.text || outputStr);
-                                } catch {
-                                    resolve(outputStr);
-                                }
-                            } else {
-                                resolve(outputStr);
-                            }
-                            return;
-                        }
-
-                        // AGENT MODE PARSE SAFELY
-                        // 1. Check explicit NO_CHANGES
-                        const noChangesMatch = outputStr.match(/^NO_CHANGES:\s*(.+)$/im);
-                        if (noChangesMatch) {
-                            resolve({
-                                action: 'no_op',
-                                path: filePath,
-                                content: fileContent,
-                                reason: noChangesMatch[1].trim(),
-                                preview: noChangesMatch[1].trim()
-                            });
-                            return;
-                        }
-
-                        // 2. Primary: Extract fenced code block (fast & reliable for small models)
-                        const extractedCode = extractCodeBlock(outputStr);
-                        if (extractedCode && extractedCode.trim().length > 0) {
-                            const summary = extractSummary(outputStr);
-                            resolve({
-                                action: 'write_file',
-                                path: filePath,
-                                content: extractedCode,
-                                reason: summary,
-                                preview: summary
-                            });
-                            return;
-                        }
-
-                        // 3. Fallback: JSON parse (in case model returned JSON)
-                        let result: any;
-                        try {
-                            const cleanedOutput = extractJSON(outputStr);
-                            result = JSON.parse(cleanedOutput);
-                        } catch {
-                            result = null;
-                        }
-
-                        if (result && typeof result === 'object' && result.content) {
-                            resolve({
-                                action: result.action === "write_file" ? "write_file" : "no_op",
-                                path: result.path || filePath,
-                                content: result.content,
-                                reason: result.reason || "No reason provided",
-                                preview: result.preview || "No preview available"
-                            });
-                            return;
-                        }
-
-                        resolve({
-                            action: "no_op",
+                    // AGENT MODE PARSE
+                    const extractedCode = extractCodeBlock(outputStr);
+                    if (extractedCode) {
+                        finishResolve({
+                            action: 'write_file',
                             path: filePath,
-                            content: fileContent,
-                            reason: "Model did not return updated code.",
-                            preview: outputStr || "No changes returned."
+                            content: extractedCode,
+                            reason: 'Updated code generated',
+                            preview: 'Updated code ready for review'
                         });
-                    } catch (e: any) {
-                        reject(new Error(`Parse error: ${e.message}`));
+                        return;
+                    }
+
+                    // Fallback: JSON parse
+                    let result: any = null;
+                    try {
+                        result = JSON.parse(extractJSON(outputStr));
+                    } catch { }
+
+                    if (result && typeof result === 'object' && result.content) {
+                        finishResolve({
+                            action: result.action === "write_file" ? "write_file" : "no_op",
+                            path: result.path || filePath,
+                            content: result.content,
+                            reason: result.reason || "Updated code generated",
+                            preview: result.preview || "Updated code ready for review"
+                        });
+                        return;
+                    }
+
+                    finishResolve({
+                        action: "no_op",
+                        path: filePath,
+                        content: fileContent,
+                        reason: "Model did not return a code block.",
+                        preview: "Model replied with text instead of code. Please try again or pick a coding model."
+                    });
+                };
+
+                res.on('data', (chunk: Buffer) => {
+                    if (signal?.aborted) return;
+                    buffer += chunk.toString('utf-8');
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+
+                    for (const line of lines) {
+                        const trimmed = line.trim();
+                        if (!trimmed) continue;
+                        try {
+                            const obj = JSON.parse(trimmed);
+                            if (obj.response) {
+                                fullText += obj.response;
+                                if (mode === 'chat' && typeof onToken === 'function') {
+                                    onToken(obj.response);
+                                }
+                            }
+                        } catch { }
+                    }
+                });
+
+                res.on('end', () => {
+                    if (signal?.aborted) {
+                        finishReject(new Error('Generation stopped by user.'));
+                        return;
+                    }
+                    if (buffer.trim()) {
+                        try {
+                            const obj = JSON.parse(buffer.trim());
+                            if (obj.response) {
+                                fullText += obj.response;
+                                if (mode === 'chat' && typeof onToken === 'function') {
+                                    onToken(obj.response);
+                                }
+                            }
+                        } catch { }
+                    }
+                    parseAndFinish();
+                });
+
+                res.on('close', () => {
+                    if (signal?.aborted) {
+                        finishReject(new Error('Generation stopped by user.'));
                     }
                 });
             }
         );
 
+        const onAbort = () => {
+            req.destroy();
+            finishReject(new Error('Generation stopped by user.'));
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
         req.on('error', (e) => {
-            reject(new Error(formatOllamaError(e)));
+            if (signal?.aborted) {
+                finishReject(new Error('Generation stopped by user.'));
+            } else {
+                finishReject(new Error(formatOllamaError(e)));
+            }
         });
 
         req.on('timeout', () => {
             req.destroy();
-            reject(new Error("Ollama request timed out"));
+            finishReject(new Error("Ollama request timed out"));
         });
 
         req.write(requestBody);

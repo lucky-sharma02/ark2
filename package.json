@@ -1,6 +1,6 @@
 {
   "name": "ollama-coder",
-  "displayName": "Ollama Coder",
+  "displayName": "Ark Coder",
   "publisher": "ark2",
   "description": "AI-powered code assistant using local Ollama",
   "version": "0.0.1",
@@ -16,7 +16,7 @@
     "commands": [
       {
         "command": "ollama-coder.open",
-        "title": "Open Ollama Coder"
+        "title": "Open Ark Coder"
       }
     ]
   },

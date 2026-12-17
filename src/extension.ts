@@ -17,7 +17,7 @@ const additionIndicatorDecorationType = vscode.window.createTextEditorDecoration
 });
 
 export function activate(context: vscode.ExtensionContext) {
-    const outputChannel = vscode.window.createOutputChannel('Ollama Coder');
+    const outputChannel = vscode.window.createOutputChannel('Ark Coder');
     let lastActiveEditor = vscode.window.activeTextEditor;
 
     vscode.window.onDidChangeActiveTextEditor(editor => {
@@ -41,7 +41,7 @@ export function activate(context: vscode.ExtensionContext) {
     let disposable = vscode.commands.registerCommand('ollama-coder.open', () => {
         const panel = vscode.window.createWebviewPanel(
             'ollamaCoder',
-            'Ollama Coder',
+            'Ark Coder',
             vscode.ViewColumn.Two,
             {
                 enableScripts: true,
@@ -50,6 +50,8 @@ export function activate(context: vscode.ExtensionContext) {
         );
 
         panel.webview.html = getWebviewContent();
+
+        let currentAbortController: AbortController | null = null;
 
         const sendModelsAndRagStatus = async () => {
             const status = getRAGStatus();
@@ -65,6 +67,16 @@ export function activate(context: vscode.ExtensionContext) {
         panel.webview.onDidReceiveMessage(async (message) => {
             if (message.command === 'initWebview' || message.command === 'refreshModels') {
                 await sendModelsAndRagStatus();
+                return;
+            }
+
+            if (message.command === 'stopGeneration') {
+                if (currentAbortController) {
+                    currentAbortController.abort();
+                    currentAbortController = null;
+                }
+                panel.webview.postMessage({ command: 'loading', state: false });
+                panel.webview.postMessage({ command: 'streamEnd' });
                 return;
             }
 
@@ -112,23 +124,38 @@ export function activate(context: vscode.ExtensionContext) {
                     previewStates.delete(filePath);
                 }
 
+                // Cancel any previous in-flight generation
+                if (currentAbortController) {
+                    currentAbortController.abort();
+                }
+                const abortController = new AbortController();
+                currentAbortController = abortController;
+
                 // Show loading immediately before RAG retrieval
                 panel.webview.postMessage({ command: 'loading', state: true });
 
-                // ── RAG: retrieve relevant repo context for both Chat & Agent ───
+                // ── RAG: retrieve relevant repo context ────────────────────────
+                // Skip RAG for trivial chat greetings OR standalone single-file edits
+                // (avoids swapping nomic-embed-text into 8 GB RAM unnecessarily)
                 let ragContext = '';
                 let ragSources: string[] = [];
-                const skipContext = mode === 'chat' && isTrivialPrompt(userPrompt);
-                if (!skipContext) {
+                const skipChat = mode === 'chat' && isTrivialPrompt(userPrompt);
+                const isStandaloneEdit = mode === 'agent' && !/\b(import|require|from\s+\.)\b/.test(fileContent);
+                if (!skipChat && !isStandaloneEdit) {
                     const ragRes = await getRAGContextWithSources(userPrompt, filePath).catch(() => ({ context: '', sources: [] }));
                     ragContext = ragRes.context;
                     ragSources = ragRes.sources;
                 }
                 // ──────────────────────────────────────────────────────────────
 
+                if (abortController.signal.aborted) {
+                    panel.webview.postMessage({ command: 'loading', state: false });
+                    return;
+                }
+
+                let streamStarted = false;
                 try {
                     if (mode === "chat") {
-                        let streamStarted = false;
                         const response = await generateCode(
                             model,
                             userPrompt,
@@ -142,7 +169,8 @@ export function activate(context: vscode.ExtensionContext) {
                                     panel.webview.postMessage({ command: 'streamStart', sources: ragSources });
                                 }
                                 panel.webview.postMessage({ command: 'streamChunk', text: token });
-                            }
+                            },
+                            abortController.signal
                         );
                         panel.webview.postMessage({ command: 'loading', state: false });
 
@@ -158,7 +186,16 @@ export function activate(context: vscode.ExtensionContext) {
                         return;
                     }
 
-                    const response = await generateCode(model, userPrompt, fileContent, filePath, mode, ragContext);
+                    const response = await generateCode(
+                        model,
+                        userPrompt,
+                        fileContent,
+                        filePath,
+                        mode,
+                        ragContext,
+                        undefined,
+                        abortController.signal
+                    );
                     panel.webview.postMessage({ command: 'loading', state: false });
 
                     // Agent Mode Handling
@@ -239,9 +276,22 @@ export function activate(context: vscode.ExtensionContext) {
                     }
 
                 } catch (error: any) {
-                    outputChannel.appendLine(`Error: ${error.message}`);
                     panel.webview.postMessage({ command: 'loading', state: false });
-                    panel.webview.postMessage({ command: 'error', text: error.message });
+                    if (streamStarted) {
+                        panel.webview.postMessage({ command: 'streamEnd' });
+                    }
+                    if (error?.message === 'Generation stopped by user.') {
+                        if (!streamStarted) {
+                            panel.webview.postMessage({ command: 'response', text: 'Generation stopped.' });
+                        }
+                    } else {
+                        outputChannel.appendLine(`Error: ${error.message}`);
+                        panel.webview.postMessage({ command: 'error', text: error.message });
+                    }
+                } finally {
+                    if (currentAbortController === abortController) {
+                        currentAbortController = null;
+                    }
                 }
             }
 

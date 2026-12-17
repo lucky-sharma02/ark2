@@ -51,7 +51,7 @@ const additionIndicatorDecorationType = vscode.window.createTextEditorDecoration
     isWholeLine: true,
 });
 function activate(context) {
-    const outputChannel = vscode.window.createOutputChannel('Ollama Coder');
+    const outputChannel = vscode.window.createOutputChannel('Ark Coder');
     let lastActiveEditor = vscode.window.activeTextEditor;
     vscode.window.onDidChangeActiveTextEditor(editor => {
         if (editor) {
@@ -69,11 +69,12 @@ function activate(context) {
     const previewStates = new Map();
     // Register command FIRST so it is always available
     let disposable = vscode.commands.registerCommand('ollama-coder.open', () => {
-        const panel = vscode.window.createWebviewPanel('ollamaCoder', 'Ollama Coder', vscode.ViewColumn.Two, {
+        const panel = vscode.window.createWebviewPanel('ollamaCoder', 'Ark Coder', vscode.ViewColumn.Two, {
             enableScripts: true,
             retainContextWhenHidden: true
         });
         panel.webview.html = (0, webview_1.getWebviewContent)();
+        let currentAbortController = null;
         const sendModelsAndRagStatus = async () => {
             const status = (0, ragManager_1.getRAGStatus)();
             panel.webview.postMessage({ command: 'ragStatus', ...status });
@@ -88,6 +89,15 @@ function activate(context) {
         panel.webview.onDidReceiveMessage(async (message) => {
             if (message.command === 'initWebview' || message.command === 'refreshModels') {
                 await sendModelsAndRagStatus();
+                return;
+            }
+            if (message.command === 'stopGeneration') {
+                if (currentAbortController) {
+                    currentAbortController.abort();
+                    currentAbortController = null;
+                }
+                panel.webview.postMessage({ command: 'loading', state: false });
+                panel.webview.postMessage({ command: 'streamEnd' });
                 return;
             }
             if (message.command === 'sendMessage') {
@@ -130,28 +140,41 @@ function activate(context) {
                     // Clear any existing preview state for this file
                     previewStates.delete(filePath);
                 }
+                // Cancel any previous in-flight generation
+                if (currentAbortController) {
+                    currentAbortController.abort();
+                }
+                const abortController = new AbortController();
+                currentAbortController = abortController;
                 // Show loading immediately before RAG retrieval
                 panel.webview.postMessage({ command: 'loading', state: true });
-                // ── RAG: retrieve relevant repo context for both Chat & Agent ───
+                // ── RAG: retrieve relevant repo context ────────────────────────
+                // Skip RAG for trivial chat greetings OR standalone single-file edits
+                // (avoids swapping nomic-embed-text into 8 GB RAM unnecessarily)
                 let ragContext = '';
                 let ragSources = [];
-                const skipContext = mode === 'chat' && (0, ollama_1.isTrivialPrompt)(userPrompt);
-                if (!skipContext) {
+                const skipChat = mode === 'chat' && (0, ollama_1.isTrivialPrompt)(userPrompt);
+                const isStandaloneEdit = mode === 'agent' && !/\b(import|require|from\s+\.)\b/.test(fileContent);
+                if (!skipChat && !isStandaloneEdit) {
                     const ragRes = await (0, ragManager_1.getRAGContextWithSources)(userPrompt, filePath).catch(() => ({ context: '', sources: [] }));
                     ragContext = ragRes.context;
                     ragSources = ragRes.sources;
                 }
                 // ──────────────────────────────────────────────────────────────
+                if (abortController.signal.aborted) {
+                    panel.webview.postMessage({ command: 'loading', state: false });
+                    return;
+                }
+                let streamStarted = false;
                 try {
                     if (mode === "chat") {
-                        let streamStarted = false;
                         const response = await (0, ollama_1.generateCode)(model, userPrompt, fileContent, filePath, mode, ragContext, (token) => {
                             if (!streamStarted) {
                                 streamStarted = true;
                                 panel.webview.postMessage({ command: 'streamStart', sources: ragSources });
                             }
                             panel.webview.postMessage({ command: 'streamChunk', text: token });
-                        });
+                        }, abortController.signal);
                         panel.webview.postMessage({ command: 'loading', state: false });
                         if (streamStarted) {
                             panel.webview.postMessage({ command: 'streamEnd' });
@@ -165,7 +188,7 @@ function activate(context) {
                         }
                         return;
                     }
-                    const response = await (0, ollama_1.generateCode)(model, userPrompt, fileContent, filePath, mode, ragContext);
+                    const response = await (0, ollama_1.generateCode)(model, userPrompt, fileContent, filePath, mode, ragContext, undefined, abortController.signal);
                     panel.webview.postMessage({ command: 'loading', state: false });
                     // Agent Mode Handling
                     if (response.action === "write_file" && response.content) {
@@ -238,9 +261,24 @@ function activate(context) {
                     }
                 }
                 catch (error) {
-                    outputChannel.appendLine(`Error: ${error.message}`);
                     panel.webview.postMessage({ command: 'loading', state: false });
-                    panel.webview.postMessage({ command: 'error', text: error.message });
+                    if (streamStarted) {
+                        panel.webview.postMessage({ command: 'streamEnd' });
+                    }
+                    if (error?.message === 'Generation stopped by user.') {
+                        if (!streamStarted) {
+                            panel.webview.postMessage({ command: 'response', text: 'Generation stopped.' });
+                        }
+                    }
+                    else {
+                        outputChannel.appendLine(`Error: ${error.message}`);
+                        panel.webview.postMessage({ command: 'error', text: error.message });
+                    }
+                }
+                finally {
+                    if (currentAbortController === abortController) {
+                        currentAbortController = null;
+                    }
                 }
             }
             if (message.command === 'applyChanges') {

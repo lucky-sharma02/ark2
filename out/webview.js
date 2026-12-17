@@ -7,7 +7,7 @@ function getWebviewContent() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Ollama Coder</title>
+<title>Ark Coder</title>
 <style>
     :root {
         --chat-bg: var(--vscode-sideBar-background);
@@ -260,11 +260,28 @@ function getWebviewContent() {
         gap: 4px;
         min-width: 0;
         flex: 1;
+        flex-wrap: wrap;
     }
 
     #model-name-select {
         max-width: 210px;
         text-overflow: ellipsis;
+    }
+
+    #custom-model-input {
+        display: none;
+        background: var(--vscode-input-background);
+        color: var(--vscode-input-foreground);
+        border: 1px solid var(--vscode-input-border);
+        border-radius: 4px;
+        padding: 3px 6px;
+        font-size: 11px;
+        width: 145px;
+        outline: none;
+    }
+
+    #custom-model-input:focus {
+        border-color: var(--vscode-focusBorder);
     }
 
     #refresh-models-btn {
@@ -282,16 +299,45 @@ function getWebviewContent() {
         white-space: nowrap;
     }
 
-    .rag-sources {
-        font-size: 10px;
-        opacity: 0.65;
-        margin-top: 6px;
-        font-family: var(--vscode-editor-font-family, monospace);
-    }
-
     .message-body {
         white-space: pre-wrap;
         word-break: break-word;
+    }
+
+    .chat-code-block {
+        background: var(--vscode-editor-background);
+        border: 1px solid var(--assistant-msg-border);
+        border-radius: 6px;
+        padding: 10px 12px;
+        margin: 8px 0;
+        font-family: var(--vscode-editor-font-family, 'Courier New', Courier, monospace);
+        font-size: 12px;
+        overflow-x: auto;
+        white-space: pre;
+    }
+
+    .inline-code {
+        background: var(--vscode-editor-background);
+        padding: 1px 5px;
+        border-radius: 3px;
+        font-family: var(--vscode-editor-font-family, 'Courier New', Courier, monospace);
+        font-size: 12px;
+    }
+
+    .send-actions {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+    }
+
+    #stop-button {
+        display: none;
+        background: #dc3545;
+        color: #fff;
+    }
+
+    #stop-button:hover {
+        background: #b02a37;
     }
 </style>
 </head>
@@ -301,6 +347,7 @@ function getWebviewContent() {
             <select id="model-name-select" title="Select installed Ollama model">
                 <option value="">Loading models...</option>
             </select>
+            <input id="custom-model-input" type="text" placeholder="e.g. qwen2.5-coder:7b" />
             <button id="refresh-models-btn" class="secondary" title="Refresh installed Ollama models">↻</button>
         </div>
         <span id="rag-status">RAG: checking...</span>
@@ -314,7 +361,10 @@ function getWebviewContent() {
                 <option value="chat">Chat Mode</option>
                 <option value="agent">Agent Mode (Refactor)</option>
             </select>
-            <button id="send-button">Send</button>
+            <div class="send-actions">
+                <button id="stop-button" title="Stop current response generation">Stop</button>
+                <button id="send-button">Send</button>
+            </div>
         </div>
     </div>
 
@@ -323,27 +373,83 @@ function getWebviewContent() {
         const chatContainer = document.getElementById('chat-container');
         const promptInput = document.getElementById('prompt-input');
         const sendButton = document.getElementById('send-button');
+        const stopButton = document.getElementById('stop-button');
         const modeSelect = document.getElementById('mode-select');
         const modelNameSelect = document.getElementById('model-name-select');
+        const customModelInput = document.getElementById('custom-model-input');
         const refreshModelsBtn = document.getElementById('refresh-models-btn');
         const ragStatusEl = document.getElementById('rag-status');
         const loadingIndicator = document.getElementById('loading');
         let activeStreamBody = null;
-        let activeStreamMsg = null;
+        let activeStreamRaw = '';
 
         // Request initial model list + RAG status on load
         vscode.postMessage({ command: 'initWebview' });
 
+        modelNameSelect.onchange = () => {
+            customModelInput.style.display = modelNameSelect.value === '__other__' ? 'inline-block' : 'none';
+            if (modelNameSelect.value === '__other__') {
+                customModelInput.focus();
+            }
+        };
+
         refreshModelsBtn.onclick = () => {
             modelNameSelect.innerHTML = '<option value="">Refreshing...</option>';
+            customModelInput.style.display = 'none';
             vscode.postMessage({ command: 'refreshModels' });
         };
+
+        stopButton.onclick = () => {
+            stopButton.disabled = true;
+            if (activeStreamBody) {
+                activeStreamRaw += '\n\n[Stopped]';
+                renderFormattedMessage(activeStreamBody, activeStreamRaw);
+            }
+            vscode.postMessage({ command: 'stopGeneration' });
+        };
+
+        function escapeHtml(str) {
+            return str
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;');
+        }
+
+        function formatInlineText(str) {
+            const escaped = escapeHtml(str);
+            const inlineCodeRegex = new RegExp('\\x60([^\\x60\\n]+)\\x60', 'g');
+            return escaped.replace(inlineCodeRegex, '<code class="inline-code">$1</code>');
+        }
+
+        function renderFormattedMessage(container, rawText) {
+            const text = String(rawText || '');
+            // Match fenced code blocks (including an unclosed trailing fence while streaming)
+            const fenceRegex = new RegExp('\\x60\\x60\\x60(?:[a-zA-Z0-9_+-]*)[ \\t]*\\r?\\n([\\s\\S]*?)(?:\\x60\\x60\\x60|$)', 'g');
+            let html = '';
+            let lastIndex = 0;
+            let match;
+
+            while ((match = fenceRegex.exec(text)) !== null) {
+                if (match.index > lastIndex) {
+                    html += formatInlineText(text.slice(lastIndex, match.index));
+                }
+                const code = match[1].replace(/\s+$/, '');
+                html += '<pre class="chat-code-block"><code>' + escapeHtml(code) + '</code></pre>';
+                lastIndex = fenceRegex.lastIndex;
+            }
+
+            if (lastIndex < text.length) {
+                html += formatInlineText(text.slice(lastIndex));
+            }
+
+            container.innerHTML = html;
+        }
 
         function scrollToBottom() {
             chatContainer.scrollTop = chatContainer.scrollHeight;
         }
 
-        function addMessage(role, text, type, sources) {
+        function addMessage(role, text, type) {
             const msgDiv = document.createElement('div');
             msgDiv.className = 'message ' + type;
             
@@ -353,17 +459,14 @@ function getWebviewContent() {
             
             const textDiv = document.createElement('div');
             textDiv.className = 'message-body';
-            textDiv.innerText = text;
+            if (type === 'assistant') {
+                renderFormattedMessage(textDiv, text);
+            } else {
+                textDiv.innerText = text;
+            }
             
             msgDiv.appendChild(roleDiv);
             msgDiv.appendChild(textDiv);
-
-            if (Array.isArray(sources) && sources.length > 0) {
-                const srcDiv = document.createElement('div');
-                srcDiv.className = 'rag-sources';
-                srcDiv.innerText = 'RAG context: ' + sources.join(', ');
-                msgDiv.appendChild(srcDiv);
-            }
 
             chatContainer.appendChild(msgDiv);
             scrollToBottom();
@@ -408,12 +511,16 @@ function getWebviewContent() {
             const text = promptInput.value.trim();
             if (!text) return;
 
+            const selectedModel = modelNameSelect.value === '__other__'
+                ? customModelInput.value.trim()
+                : modelNameSelect.value;
+
             addMessage('You', text, 'user');
             vscode.postMessage({
                 command: 'sendMessage',
                 text: text,
                 model: modeSelect.value,
-                modelName: modelNameSelect.value
+                modelName: selectedModel
             });
             promptInput.value = '';
         };
@@ -446,6 +553,11 @@ function getWebviewContent() {
                             modelNameSelect.appendChild(opt);
                         });
                     }
+                    const otherOpt = document.createElement('option');
+                    otherOpt.value = '__other__';
+                    otherOpt.innerText = 'Other (Custom model)...';
+                    modelNameSelect.appendChild(otherOpt);
+                    customModelInput.style.display = 'none';
                     break;
                 }
                 case 'ragStatus': {
@@ -457,20 +569,25 @@ function getWebviewContent() {
                     break;
                 }
                 case 'streamStart': {
-                    activeStreamMsg = addMessage('Assistant', '', 'assistant', message.sources);
-                    activeStreamBody = activeStreamMsg.querySelector('.message-body');
+                    activeStreamRaw = '';
+                    const streamMsg = addMessage('Assistant', '', 'assistant');
+                    activeStreamBody = streamMsg.querySelector('.message-body');
                     break;
                 }
                 case 'streamChunk': {
                     if (activeStreamBody) {
-                        activeStreamBody.innerText += message.text;
+                        activeStreamRaw += message.text;
+                        renderFormattedMessage(activeStreamBody, activeStreamRaw);
                         scrollToBottom();
                     }
                     break;
                 }
                 case 'streamEnd': {
+                    if (activeStreamBody) {
+                        renderFormattedMessage(activeStreamBody, activeStreamRaw);
+                    }
                     activeStreamBody = null;
-                    activeStreamMsg = null;
+                    activeStreamRaw = '';
                     break;
                 }
                 case 'response':
@@ -482,7 +599,7 @@ function getWebviewContent() {
                             displayText = p.response || p.preview || p.text || displayText;
                         } catch (e) {}
                     }
-                    addMessage('Assistant', displayText, 'assistant', message.sources);
+                    addMessage('Assistant', displayText, 'assistant');
                     break;
                 case 'error':
                     addMessage('Error', message.text, 'assistant');
@@ -490,6 +607,9 @@ function getWebviewContent() {
                 case 'loading':
                     loadingIndicator.style.display = message.state ? 'block' : 'none';
                     sendButton.disabled = message.state;
+                    sendButton.style.display = message.state ? 'none' : 'inline-block';
+                    stopButton.style.display = message.state ? 'inline-block' : 'none';
+                    stopButton.disabled = false;
                     break;
                 case 'confirm':
                     console.info("Confirm message received:", message.data);
