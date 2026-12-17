@@ -242,9 +242,69 @@ function getWebviewContent() {
     @keyframes spin {
         to { transform: rotate(360deg); }
     }
+
+    #top-bar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 15px;
+        border-bottom: 1px solid var(--assistant-msg-border);
+        background: var(--chat-bg);
+        font-size: 11px;
+    }
+
+    .model-picker-wrap {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+        flex: 1;
+    }
+
+    #model-name-select {
+        max-width: 210px;
+        text-overflow: ellipsis;
+    }
+
+    #refresh-models-btn {
+        padding: 3px 7px;
+        font-size: 11px;
+    }
+
+    #rag-status {
+        font-size: 10px;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: var(--assistant-msg-bg);
+        border: 1px solid var(--assistant-msg-border);
+        opacity: 0.85;
+        white-space: nowrap;
+    }
+
+    .rag-sources {
+        font-size: 10px;
+        opacity: 0.65;
+        margin-top: 6px;
+        font-family: var(--vscode-editor-font-family, monospace);
+    }
+
+    .message-body {
+        white-space: pre-wrap;
+        word-break: break-word;
+    }
 </style>
 </head>
 <body>
+    <div id="top-bar">
+        <div class="model-picker-wrap">
+            <select id="model-name-select" title="Select installed Ollama model">
+                <option value="">Loading models...</option>
+            </select>
+            <button id="refresh-models-btn" class="secondary" title="Refresh installed Ollama models">↻</button>
+        </div>
+        <span id="rag-status">RAG: checking...</span>
+    </div>
     <div id="chat-container"></div>
     <div id="loading"><span class="loading-spinner"></span>AI is thinking...</div>
     <div id="input-container">
@@ -264,13 +324,26 @@ function getWebviewContent() {
         const promptInput = document.getElementById('prompt-input');
         const sendButton = document.getElementById('send-button');
         const modeSelect = document.getElementById('mode-select');
+        const modelNameSelect = document.getElementById('model-name-select');
+        const refreshModelsBtn = document.getElementById('refresh-models-btn');
+        const ragStatusEl = document.getElementById('rag-status');
         const loadingIndicator = document.getElementById('loading');
+        let activeStreamBody = null;
+        let activeStreamMsg = null;
+
+        // Request initial model list + RAG status on load
+        vscode.postMessage({ command: 'initWebview' });
+
+        refreshModelsBtn.onclick = () => {
+            modelNameSelect.innerHTML = '<option value="">Refreshing...</option>';
+            vscode.postMessage({ command: 'refreshModels' });
+        };
 
         function scrollToBottom() {
             chatContainer.scrollTop = chatContainer.scrollHeight;
         }
 
-        function addMessage(role, text, type) {
+        function addMessage(role, text, type, sources) {
             const msgDiv = document.createElement('div');
             msgDiv.className = 'message ' + type;
             
@@ -279,10 +352,19 @@ function getWebviewContent() {
             roleDiv.innerText = role;
             
             const textDiv = document.createElement('div');
+            textDiv.className = 'message-body';
             textDiv.innerText = text;
             
             msgDiv.appendChild(roleDiv);
             msgDiv.appendChild(textDiv);
+
+            if (Array.isArray(sources) && sources.length > 0) {
+                const srcDiv = document.createElement('div');
+                srcDiv.className = 'rag-sources';
+                srcDiv.innerText = 'RAG context: ' + sources.join(', ');
+                msgDiv.appendChild(srcDiv);
+            }
+
             chatContainer.appendChild(msgDiv);
             scrollToBottom();
             return msgDiv;
@@ -330,7 +412,8 @@ function getWebviewContent() {
             vscode.postMessage({
                 command: 'sendMessage',
                 text: text,
-                model: modeSelect.value
+                model: modeSelect.value,
+                modelName: modelNameSelect.value
             });
             promptInput.value = '';
         };
@@ -345,6 +428,51 @@ function getWebviewContent() {
         window.addEventListener('message', event => {
             const message = event.data;
             switch (message.command) {
+                case 'modelsList': {
+                    const models = message.models || [];
+                    modelNameSelect.innerHTML = '';
+                    if (models.length === 0) {
+                        const opt = document.createElement('option');
+                        opt.value = '';
+                        opt.innerText = message.error ? 'Ollama offline' : 'No models found';
+                        modelNameSelect.appendChild(opt);
+                    } else {
+                        models.forEach((m, idx) => {
+                            const opt = document.createElement('option');
+                            opt.value = m.name;
+                            const gb = m.sizeBytes ? (m.sizeBytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB' : '';
+                            opt.innerText = gb ? (m.name + ' (' + gb + ')') : m.name;
+                            if (idx === 0) opt.selected = true; // Lightest model first for 8 GB RAM
+                            modelNameSelect.appendChild(opt);
+                        });
+                    }
+                    break;
+                }
+                case 'ragStatus': {
+                    if (message.ready) {
+                        ragStatusEl.innerText = 'RAG: ' + message.chunkCount + ' chunks';
+                    } else {
+                        ragStatusEl.innerText = 'RAG: inactive';
+                    }
+                    break;
+                }
+                case 'streamStart': {
+                    activeStreamMsg = addMessage('Assistant', '', 'assistant', message.sources);
+                    activeStreamBody = activeStreamMsg.querySelector('.message-body');
+                    break;
+                }
+                case 'streamChunk': {
+                    if (activeStreamBody) {
+                        activeStreamBody.innerText += message.text;
+                        scrollToBottom();
+                    }
+                    break;
+                }
+                case 'streamEnd': {
+                    activeStreamBody = null;
+                    activeStreamMsg = null;
+                    break;
+                }
                 case 'response':
                     // Defensive: If model returned raw JSON in response command, strip it
                     let displayText = message.text;
@@ -354,7 +482,7 @@ function getWebviewContent() {
                             displayText = p.response || p.preview || p.text || displayText;
                         } catch (e) {}
                     }
-                    addMessage('Assistant', displayText, 'assistant');
+                    addMessage('Assistant', displayText, 'assistant', message.sources);
                     break;
                 case 'error':
                     addMessage('Error', message.text, 'assistant');

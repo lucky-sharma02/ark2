@@ -1,6 +1,7 @@
 {
   "name": "ollama-coder",
   "displayName": "Ollama Coder",
+  "publisher": "ark2",
   "description": "AI-powered code assistant using local Ollama",
   "version": "0.0.1",
   "engines": {
@@ -21,7 +22,9 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "test": "tsc -p ./ && node out/test/benchmark-suite.js",
+    "benchmark": "tsc -p ./ && node out/test/benchmark-suite.js"
   },
   "devDependencies": {
     "@types/node": "^18.19.130",

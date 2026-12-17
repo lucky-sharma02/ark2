@@ -39,6 +39,7 @@ const vscode = __importStar(require("vscode"));
 const webview_1 = require("./webview");
 const ollama_1 = require("./ollama");
 const diff = __importStar(require("diff"));
+const ragManager_1 = require("./rag/ragManager");
 // Decoration types for editor preview
 const deletionDecorationType = vscode.window.createTextEditorDecorationType({
     backgroundColor: 'rgba(255, 0, 0, 0.2)',
@@ -64,53 +65,118 @@ function activate(context) {
             editor.setDecorations(additionIndicatorDecorationType, []);
         }
     };
-    // ✅ Track original/final code for previews
+    // Track original/final code for previews
     const previewStates = new Map();
+    // Register command FIRST so it is always available
     let disposable = vscode.commands.registerCommand('ollama-coder.open', () => {
         const panel = vscode.window.createWebviewPanel('ollamaCoder', 'Ollama Coder', vscode.ViewColumn.Two, {
             enableScripts: true,
             retainContextWhenHidden: true
         });
         panel.webview.html = (0, webview_1.getWebviewContent)();
+        const sendModelsAndRagStatus = async () => {
+            const status = (0, ragManager_1.getRAGStatus)();
+            panel.webview.postMessage({ command: 'ragStatus', ...status });
+            try {
+                const models = await (0, ollama_1.listInstalledModels)();
+                panel.webview.postMessage({ command: 'modelsList', models });
+            }
+            catch (err) {
+                panel.webview.postMessage({ command: 'modelsList', models: [], error: err.message });
+            }
+        };
         panel.webview.onDidReceiveMessage(async (message) => {
+            if (message.command === 'initWebview' || message.command === 'refreshModels') {
+                await sendModelsAndRagStatus();
+                return;
+            }
             if (message.command === 'sendMessage') {
                 const userPrompt = message.text;
                 const mode = message.model;
-                const model = "llama3.2:latest";
+                let model = message.modelName || '';
+                if (!model) {
+                    try {
+                        const installed = await (0, ollama_1.listInstalledModels)();
+                        if (installed.length === 0) {
+                            panel.webview.postMessage({
+                                command: 'error',
+                                text: 'No Ollama chat models found. Pull a model (e.g. `ollama pull llama3.2:latest`) and click ↻.'
+                            });
+                            return;
+                        }
+                        model = installed[0].name; // Lightest installed model
+                    }
+                    catch (err) {
+                        panel.webview.postMessage({ command: 'error', text: err.message });
+                        return;
+                    }
+                }
                 let filePath = "";
                 let fileContent = "";
+                // Always read the active file — used by both agent and chat mode
+                const activeEditor = vscode.window.activeTextEditor || lastActiveEditor;
+                if (activeEditor) {
+                    filePath = activeEditor.document.uri.fsPath;
+                    fileContent = activeEditor.document.getText();
+                }
                 if (mode === "agent") {
-                    const editor = vscode.window.activeTextEditor || lastActiveEditor;
-                    if (!editor) {
+                    if (!activeEditor) {
                         panel.webview.postMessage({
                             command: 'error',
                             text: 'Please focus a file first to use Agent Mode.'
                         });
                         return;
                     }
-                    filePath = editor.document.uri.fsPath;
-                    fileContent = editor.document.getText();
                     // Clear any existing preview state for this file
                     previewStates.delete(filePath);
                 }
+                // Show loading immediately before RAG retrieval
                 panel.webview.postMessage({ command: 'loading', state: true });
+                // ── RAG: retrieve relevant repo context for both Chat & Agent ───
+                let ragContext = '';
+                let ragSources = [];
+                const skipContext = mode === 'chat' && (0, ollama_1.isTrivialPrompt)(userPrompt);
+                if (!skipContext) {
+                    const ragRes = await (0, ragManager_1.getRAGContextWithSources)(userPrompt, filePath).catch(() => ({ context: '', sources: [] }));
+                    ragContext = ragRes.context;
+                    ragSources = ragRes.sources;
+                }
+                // ──────────────────────────────────────────────────────────────
                 try {
-                    const response = await (0, ollama_1.generateCode)(model, userPrompt, fileContent, filePath, mode);
-                    panel.webview.postMessage({ command: 'loading', state: false });
                     if (mode === "chat") {
-                        panel.webview.postMessage({
-                            command: 'response',
-                            text: typeof response === "string" ? response : (response?.preview || "Done")
+                        let streamStarted = false;
+                        const response = await (0, ollama_1.generateCode)(model, userPrompt, fileContent, filePath, mode, ragContext, (token) => {
+                            if (!streamStarted) {
+                                streamStarted = true;
+                                panel.webview.postMessage({ command: 'streamStart', sources: ragSources });
+                            }
+                            panel.webview.postMessage({ command: 'streamChunk', text: token });
                         });
+                        panel.webview.postMessage({ command: 'loading', state: false });
+                        if (streamStarted) {
+                            panel.webview.postMessage({ command: 'streamEnd' });
+                        }
+                        else {
+                            panel.webview.postMessage({
+                                command: 'response',
+                                text: typeof response === "string" ? response : (response?.preview || "Done"),
+                                sources: ragSources
+                            });
+                        }
                         return;
                     }
+                    const response = await (0, ollama_1.generateCode)(model, userPrompt, fileContent, filePath, mode, ragContext);
+                    panel.webview.postMessage({ command: 'loading', state: false });
                     // Agent Mode Handling
                     if (response.action === "write_file" && response.content) {
                         const newCode = response.content;
-                        const diffResult = diff.diffLines(fileContent, newCode);
+                        // Normalize line endings so CRLF vs LF doesn't show the whole file as changed
+                        const normalizedOriginal = fileContent.replace(/\r\n/g, '\n');
+                        const normalizedNew = newCode.replace(/\r\n/g, '\n');
+                        const diffResult = diff.diffLines(normalizedOriginal, normalizedNew);
                         const hasChanges = diffResult.some(part => part.added || part.removed);
                         if (hasChanges) {
-                            // ✅ PREVIEW GENERATION
+                            // PREVIEW GENERATION
                             let previewText = "";
                             const deletions = [];
                             const additions = [];
@@ -132,8 +198,8 @@ function activate(context) {
                                     currentLine += lineCount;
                                 }
                             });
-                            // Store state
-                            previewStates.set(filePath, { original: fileContent, final: newCode });
+                            // Store state — use normalized versions to prevent CRLF ghost changes
+                            previewStates.set(filePath, { original: normalizedOriginal, final: normalizedNew });
                             const editor = vscode.window.activeTextEditor || lastActiveEditor;
                             if (editor && editor.document.uri.fsPath === filePath) {
                                 // Apply Preview to File
@@ -153,27 +219,27 @@ function activate(context) {
                                     path: filePath,
                                     newCode: newCode,
                                     diff: diffResult,
-                                    language: getLanguageFromPath(filePath) // ✅ Detect language
+                                    language: getLanguageFromPath(filePath)
                                 }
                             });
                         }
                         else {
                             panel.webview.postMessage({
                                 command: 'response',
-                                text: response.preview || "I've reviewed the code and no changes are needed."
+                                text: `Review complete: No changes needed. The file already implements this.\n\nSummary: ${response.preview || response.reason || 'Code already matches request.'}`
                             });
                         }
                     }
                     else {
                         panel.webview.postMessage({
                             command: 'response',
-                            text: response.preview || "No changes suggested."
+                            text: response.preview || response.reason || "No changes suggested."
                         });
                     }
                 }
                 catch (error) {
                     outputChannel.appendLine(`Error: ${error.message}`);
-                    panel.webview.postMessage({ command: 'loading', state: false }); // ✅ FIX: Re-enable button on error
+                    panel.webview.postMessage({ command: 'loading', state: false });
                     panel.webview.postMessage({ command: 'error', text: error.message });
                 }
             }
@@ -213,12 +279,26 @@ function activate(context) {
                 clearDecorations();
             }
         });
-        // Clear decorations when panel is closed
         panel.onDidDispose(() => {
             clearDecorations();
         });
     });
     context.subscriptions.push(disposable);
+    // ── RAG: background initialise for current workspace ────────────────
+    try {
+        const workspaceFolders = vscode.workspace.workspaceFolders;
+        if (workspaceFolders && workspaceFolders.length > 0) {
+            const workspaceRoot = workspaceFolders[0].uri.fsPath;
+            (0, ragManager_1.initRAG)(workspaceRoot).catch(err => outputChannel.appendLine(`RAG init error: ${err.message}`));
+            // Re-index a file every time it is saved
+            context.subscriptions.push(vscode.workspace.onDidSaveTextDocument(doc => {
+                (0, ragManager_1.reindexFile)(doc.uri.fsPath).catch(() => { });
+            }));
+        }
+    }
+    catch (e) {
+        outputChannel.appendLine(`Workspace RAG setup error: ${e.message}`);
+    }
 }
 function getLanguageFromPath(filePath) {
     const ext = filePath.split('.').pop()?.toLowerCase();
